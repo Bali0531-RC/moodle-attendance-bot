@@ -28,6 +28,11 @@ function isIgnorableMessengerImage(imgSrc) {
   return false;
 }
 
+/** Messenger thread id of a URL (".../t/123", ".../e2ee/t/123"), or null. */
+export function threadIdOf(url) {
+  return String(url || '').match(/\/t\/([^/?#]+)/)?.[1] || null;
+}
+
 /**
  * Detects if Messenger tab is logged out, asking for "Continue as...", or asking for the 6-digit E2EE PIN.
  * Automatically recovers if possible or logs a clear alert!
@@ -120,12 +125,13 @@ export async function checkAndRecoverMessengerSession(context, messengerPage, { 
     }
 
     // 4. Verify we are actually on the target group thread
-    if (
-      cookiesValid &&
-      config.messenger_group_url &&
-      !messengerPage.url().includes('/t/')
-    ) {
+    const wantedThread = threadIdOf(config.messenger_group_url);
+    if (cookiesValid && config.messenger_group_url && wantedThread && threadIdOf(messengerPage.url()) !== wantedThread) {
+      log.info(`🧭 [MESSENGER] Nem a beállított csoport van megnyitva (${threadIdOf(messengerPage.url()) || 'nincs szál'} ≠ ${wantedThread}), visszanavigálás...`);
       await messengerPage.goto(config.messenger_group_url, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      if (threadIdOf(messengerPage.url()) !== wantedThread) {
+        log.warn(`⚠️ [MESSENGER] A beállított csoport (${wantedThread}) nem töltődött be: ${messengerPage.url()}`);
+      }
     }
 
     const finalValid = await hasValidMessengerSession(context);
@@ -149,6 +155,19 @@ export function createChatHandlers({ context, messengerPage, moodlePage, getConf
   const recentImageBuffers = new Map();
   const recentChatHistory = [];
   const activity = { lastAt: Date.now(), messages: 0, images: 0 };
+  let lastThreadWarn = 0;
+
+  /** Chat content only counts while the tab shows the configured group (a manual thread switch must not feed codes in). */
+  function onConfiguredThread() {
+    const wanted = threadIdOf(getConfig().messenger_group_url);
+    if (!wanted) return true;
+    if (threadIdOf(messengerPage.url()) === wanted) return true;
+    if (Date.now() - lastThreadWarn > 60_000) {
+      lastThreadWarn = Date.now();
+      log.warn(`⚠️ [MESSENGER] A fül nem a beállított csoportot mutatja (${messengerPage.url()}), az üzenetek figyelmen kívül maradnak.`);
+    }
+    return false;
+  }
 
   async function submitQr(url) {
     const ok = await submitQrUrl(moodlePage, url, getConfig());
@@ -191,8 +210,10 @@ export function createChatHandlers({ context, messengerPage, moodlePage, getConf
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           const response = await context.request.get(imgSrc, { timeout: 10000 });
-          if (response.ok()) {
-            return await response.body();
+          try {
+            if (response.ok()) return await response.body();
+          } finally {
+            await response.dispose().catch(() => {});
           }
           break;
         } catch (reqErr) {
@@ -211,6 +232,7 @@ export function createChatHandlers({ context, messengerPage, moodlePage, getConf
   async function onNewChatImage(imgSrc, bypassSchedule = false) {
     if (!imgSrc || seenImageUrls.has(imgSrc)) return;
     if (isIgnorableMessengerImage(imgSrc)) return;
+    if (!bypassSchedule && !onConfiguredThread()) return;
 
     seenImageUrls.add(imgSrc);
     activity.lastAt = Date.now();
@@ -250,6 +272,7 @@ export function createChatHandlers({ context, messengerPage, moodlePage, getConf
   async function onNewChatMessage(text, bypassSchedule = false) {
     const clean = text.trim();
     if (!clean || seenTexts.has(clean)) return;
+    if (!bypassSchedule && !onConfiguredThread()) return;
     seenTexts.add(clean);
     activity.lastAt = Date.now();
     activity.messages++;

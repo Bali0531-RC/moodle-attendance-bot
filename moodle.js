@@ -38,6 +38,19 @@ export function withMainPageLock(fn) {
   return mainPageLock.run(fn);
 }
 
+/**
+ * Chat content is untrusted: only ever hand the authenticated Moodle tab an attendance URL on the configured Moodle origin.
+ */
+export function isTrustedAttendanceUrl(url, config = {}) {
+  try {
+    const target = new URL(url);
+    if (!/^https?:$/.test(target.protocol) || !config.moodle_base_url) return false;
+    return target.origin === new URL(config.moodle_base_url).origin && target.pathname.includes('/mod/attendance/');
+  } catch {
+    return false;
+  }
+}
+
 export function isQrRunning() {
   return qrPreemptCount > 0;
 }
@@ -381,6 +394,10 @@ async function fillAttendanceFormIfPresent(page, code = null) {
  * FAST PATH (< 1 sec) with Priority, Deduplication, and Course Schedule Verification!
  */
 export async function submitQrUrl(moodlePage, qrUrl, config = {}) {
+  if (!isTrustedAttendanceUrl(qrUrl, config)) {
+    log.warn(`🛑 [QR SKIPPELVE - NEM MEGBÍZHATÓ URL] Csak a moodle_base_url (${config.moodle_base_url || 'nincs megadva'}) alatti /mod/attendance/ linkek engedélyezettek, kihagyva.`);
+    return false;
+  }
   const sessMatch = qrUrl.match(/[?&]sessid=(\d+)/i);
   const sessId = sessMatch ? sessMatch[1] : null;
 
@@ -518,8 +535,16 @@ export async function attemptCodeAcrossLinks(page, code, config, { signal, attem
   let formsSeen = 0;
   let formsRejected = 0;
 
+  let considered = 0;
   for (const courseUrl of eligibleUrls) {
     if (signal?.aborted) return { success: false, aborted: true, reason: 'cancelled' };
+
+    // The pass can take a while: re-check this course's group window right before touching it.
+    if (!checkCourseSchedule(config, courseUrl).allowed) {
+      log.info(`⏭️ [TÁRGY KIHAGYVA - IDŐSÁV LEZÁRULT] ${courseUrl}`);
+      continue;
+    }
+    considered++;
 
     try {
       await page.goto(courseUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
@@ -541,6 +566,13 @@ export async function attemptCodeAcrossLinks(page, code, config, { signal, attem
 
       if (sessId && completedSessionIds.has(sessId)) {
         log.info(`ℹ️ [KORÁBBAN MEGERŐSÍTVE] ${courseUrl} (sessid=${sessId}): más tárgyak keresése folytatódik.`);
+        continue;
+      }
+
+      // ...and again after navigation / possible SSO login, immediately before submitting.
+      if (!checkCourseSchedule(config, courseUrl).allowed) {
+        log.info(`⏭️ [TÁRGY KIHAGYVA - IDŐSÁV LEZÁRULT BELÉPÉS KÖZBEN] ${courseUrl}`);
+        considered--;
         continue;
       }
 
@@ -567,7 +599,7 @@ export async function attemptCodeAcrossLinks(page, code, config, { signal, attem
 
   // "allRejected": every course had an open form and Moodle said the password is wrong everywhere.
   // If some course had no open form yet, the code might still be meant for that one -> not a strike.
-  const allRejected = formsSeen > 0 && formsRejected === formsSeen && formsSeen === eligibleUrls.length;
+  const allRejected = formsSeen > 0 && formsRejected === formsSeen && formsSeen === considered;
   return { success: false, formSeen: formsSeen > 0, rejected: formsRejected > 0, allRejected, reason: 'not-recorded' };
 }
 

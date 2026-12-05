@@ -16,6 +16,7 @@ const STOPWORDS = new Set([
   'sziasz', 'helloo', 'köszi!', 'koszii', 'köszön', 'rendbe', 'jolesz'
 ]);
 
+let providerHintShown = false;
 let copilotWarned = false;
 function warnCopilotUnofficial() {
   if (copilotWarned) return;
@@ -56,7 +57,7 @@ function readCopilotToken(env) {
  *   openai        -> any OpenAI-compatible API: AI_API_KEY (+ AI_BASE_URL, AI_MODEL)
  *   github-models -> GitHub Models: GITHUB_MODELS_TOKEN / GITHUB_TOKEN (needs "models:read")
  *   copilot       -> UNOFFICIAL GitHub Copilot endpoint (COPILOT_TOKEN / .copilot-token.json)
- *   (unset)       -> openai if AI_API_KEY is set, else copilot if a Copilot token already exists, else none
+ *   (unset)       -> none (AI is always opt-in)
  *
  * @returns {{ token: string, baseUrl: string, model: string, isCopilot: boolean, provider: string } | null}
  */
@@ -65,9 +66,12 @@ export function getAiCredentials(env = process.env) {
   if (provider === 'none' || provider === 'off' || provider === 'regex') return null;
 
   if (!provider) {
-    if (env.AI_API_KEY?.trim()) provider = 'openai';
-    else if (readCopilotToken(env)) provider = 'copilot';
-    else return null;
+    // Never pick a provider implicitly: chat text must not leave the machine unless the user opted in.
+    if ((env.AI_API_KEY?.trim() || readCopilotToken(env)) && !providerHintShown) {
+      providerHintShown = true;
+      log.info('ℹ️ [AI] Van AI kulcs/token beállítva, de az AI_PROVIDER nincs megadva -> csak regex fut. Engedélyezéshez: AI_PROVIDER=openai | github-models | copilot');
+    }
+    return null;
   }
 
   if (provider === 'openai') {

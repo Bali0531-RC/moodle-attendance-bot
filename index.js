@@ -6,7 +6,7 @@ import { chromium } from 'playwright';
 // Prefer IPv4 over IPv6 so fbcdn.net requests never stall for 4s+ on servers/Docker without IPv6 routing
 dns.setDefaultResultOrder('ipv4first');
 
-import { DATA_DIR, HEARTBEAT_FILE, USER_DATA_DIR, CONFIG_PATH } from './paths.js';
+import { DATA_DIR, HEARTBEAT_FILE, USER_DATA_DIR } from './paths.js';
 import { getConfig, initConfig, watchConfig } from './config.js';
 import { log } from './logger.js';
 import { notify } from './notify.js';
@@ -22,7 +22,7 @@ const SESSION_ALERT_COOLDOWN_MS = 30 * 60_000;
 
 async function main() {
   initConfig();
-  watchConfig(CONFIG_PATH);
+  watchConfig();
   fs.mkdirSync(DATA_DIR, { recursive: true });
 
   const isHeadless = process.env.HEADLESS === 'true' || Boolean(getConfig().headless);

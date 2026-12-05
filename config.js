@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { CONFIG_PATH } from './paths.js';
+import { CONFIG_CANDIDATES, resolveConfigPath } from './paths.js';
 import { log } from './logger.js';
 
 export const DEFAULTS = Object.freeze({
@@ -104,8 +104,18 @@ export function validateConfig(raw) {
       errors.push(`Ismeretlen "timezone": ${raw.timezone}`);
     }
   }
-  if (raw.hourly_retry !== undefined && (typeof raw.hourly_retry !== 'object' || raw.hourly_retry === null)) {
-    errors.push('"hourly_retry" objektum kell legyen ({ enabled, duration_minutes, interval_seconds })');
+  if (raw.hourly_retry !== undefined) {
+    const h = raw.hourly_retry;
+    if (typeof h !== 'object' || h === null || Array.isArray(h)) {
+      errors.push('"hourly_retry" objektum kell legyen ({ enabled, duration_minutes, interval_seconds })');
+    } else {
+      if (h.enabled !== undefined && typeof h.enabled !== 'boolean') errors.push('"hourly_retry.enabled" true/false kell legyen');
+      for (const key of ['duration_minutes', 'interval_seconds']) {
+        if (h[key] !== undefined && (typeof h[key] !== 'number' || !Number.isFinite(h[key]) || h[key] <= 0)) {
+          errors.push(`"hourly_retry.${key}" pozitív szám kell legyen`);
+        }
+      }
+    }
   }
   if (!raw.messenger_group_url || /YOUR_GROUP_THREAD_ID|CSOPORT_THREAD_ID/.test(raw.messenger_group_url)) {
     warnings.push('A "messenger_group_url" még a minta érték – add meg a saját csoportod linkjét!');
@@ -121,7 +131,7 @@ export function validateConfig(raw) {
   return { config, errors, warnings };
 }
 
-export function loadConfigFile(file = CONFIG_PATH) {
+export function loadConfigFile(file = resolveConfigPath()) {
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
@@ -135,7 +145,7 @@ let current = null;
 const listeners = new Set();
 
 /** Loads the config at startup; throws with a readable message on invalid config. */
-export function initConfig(file = CONFIG_PATH) {
+export function initConfig(file = resolveConfigPath()) {
   const { config, errors, warnings } = loadConfigFile(file);
   warnings.forEach((w) => log.warn(`⚠️ [CONFIG] ${w}`));
   if (!config) {
@@ -161,11 +171,14 @@ export function setConfig(next) {
   return true;
 }
 
-/** Re-reads config.json whenever it changes; invalid edits keep the previous working config. */
-export function watchConfig(file = CONFIG_PATH, onChange) {
+/**
+ * Re-reads the active config whenever any candidate file changes (so a config.json that is created later,
+ * e.g. by `sync-ics`, is picked up too). Invalid edits keep the previous working config.
+ */
+export function watchConfig(onChange, files = CONFIG_CANDIDATES) {
   if (onChange) listeners.add(onChange);
-  fs.watchFile(file, { interval: 2000 }, () => {
-    const { config, errors, warnings } = loadConfigFile(file);
+  const reload = () => {
+    const { config, errors, warnings } = loadConfigFile(resolveConfigPath());
     if (!config) {
       log.warn(`⚠️ [CONFIG] A config.json módosítása hibás, a korábbi beállítások maradnak:\n - ${errors.join('\n - ')}`);
       return;
@@ -174,5 +187,10 @@ export function watchConfig(file = CONFIG_PATH, onChange) {
     current = config;
     log.info('🔄 [CONFIG] config.json változás észlelve, beállítások és órarend újratöltve!');
     listeners.forEach((fn) => fn(config));
-  });
+  };
+  for (const file of files) {
+    fs.watchFile(file, { interval: 2000 }, (cur, prev) => {
+      if (cur.mtimeMs !== prev.mtimeMs) reload();
+    });
+  }
 }

@@ -228,3 +228,61 @@ test('TtlSet: lejár és korlátos; Semaphore: sorba állít', async () => {
   await waiting;
   assert.equal(got, true);
 });
+
+test('az egész órás ablak a kód ÉRKEZÉSÉHEZ igazodik (10:59:50 -> 11:00 ablak akkor is, ha az első kör 11:00:05-ig tart)', async () => {
+  // Budapest téli idő = UTC+1 -> érkezés 10:59:50 helyi = 09:59:50Z, az ablak 10:00:00Z-10:02:00Z
+  let clock = new Date('2026-12-05T09:59:50.000Z').getTime();
+  const receivedAt = new Date(clock);
+  const hourlyCalls = [];
+  const attempt = async () => {
+    if (clock < new Date('2026-12-05T10:00:00.000Z').getTime()) {
+      clock = new Date('2026-12-05T10:00:05.000Z').getTime(); // az első kör átnyúlik az óra elejére
+      return { success: false };
+    }
+    hourlyCalls.push(new Date(clock).toISOString());
+    return { success: true };
+  };
+  const { manager } = makeManager({ attempt, now: () => new Date(clock), config: { retry_max_attempts: 1 } });
+  const job = manager.submit('LATE11');
+  assert.deepEqual(job.receivedAt, receivedAt);
+  await job.promise;
+  assert.equal(job.state, 'done', 'a 11:00-s ablak még nyitva volt, nem csúszott 12:00-ra');
+  assert.equal(job.result.phase, 'hourly');
+  assert.equal(hourlyCalls.length, 1);
+});
+
+test('az órás ablak teljesen lezárult -> nincs újrapróba', async () => {
+  let clock = new Date('2026-12-05T09:59:50.000Z').getTime();
+  const attempt = async () => {
+    clock = new Date('2026-12-05T10:05:00.000Z').getTime(); // az első kör az ablak után ér véget
+    return { success: false };
+  };
+  const { manager } = makeManager({ attempt, now: () => new Date(clock), config: { retry_max_attempts: 1 } });
+  const job = manager.submit('GONE11');
+  await job.promise;
+  assert.equal(job.state, 'failed');
+});
+
+test('a párhuzamossági limit újratöltéskor is egyetlen közös korlát marad', async () => {
+  const cfg = { ...baseConfig, max_parallel_codes: 2 };
+  let running = 0;
+  let peak = 0;
+  const manager = new CodeManager({
+    getConfig: () => cfg,
+    openPage: async () => fakePage(),
+    attempt: async () => {
+      running++;
+      peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, 30));
+      running--;
+      return { success: true };
+    },
+  });
+  const jobs = ['A1A1A1', 'B2B2B2'].map((c) => manager.submit(c));
+  await new Promise((r) => setTimeout(r, 5));
+  cfg.max_parallel_codes = 1; // a limit csökken, miközben 2 job tart
+  const later = ['C3C3C3', 'D4D4D4'].map((c) => manager.submit(c));
+  await Promise.all([...jobs, ...later].map((j) => j.promise));
+  assert.equal(peak, 2, 'a már futó 2 befejezi, az újak a csökkentett limit szerint várnak');
+  assert.equal(manager.semaphore.used, 0);
+});

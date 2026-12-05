@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AUTH_STATE_PATH as AUTH_PATH, CONFIG_PATH, CONFIG_WRITE_PATH, ICS_CACHE_PATH } from './paths.js';
+import { AUTH_STATE_PATH as AUTH_PATH, CONFIG_WRITE_PATH, ICS_CACHE_PATH, resolveConfigPath } from './paths.js';
 import { log } from './logger.js';
 import { writeSecretFileSync } from './util.js';
 
@@ -181,7 +181,7 @@ async function fetchMoodleCourseTitles(attendanceUrls) {
  * - If run without `auth.json` (offline/other user before login), exports all courses from the .ics by name.
  */
 export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 15) {
-  const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+  const cfg = JSON.parse(fs.readFileSync(resolveConfigPath(), 'utf-8'));
   const icsUrl = icsUrlInput || cfg.neptun_ics_url;
   if (!icsUrl) {
     throw new Error('Nincs megadva Neptun .ics URL!');

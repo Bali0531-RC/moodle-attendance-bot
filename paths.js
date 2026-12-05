@@ -19,11 +19,23 @@ export const CONFIG_WRITE_PATH = process.env.CONFIG_PATH
   ? path.resolve(process.env.CONFIG_PATH)
   : path.join(DATA_DIR, 'config.json');
 
-/** Where config is read from: the user's config.json, otherwise config.example.json. */
-export const CONFIG_PATH = (() => {
-  const candidates = [CONFIG_WRITE_PATH, path.join(APP_DIR, 'config.json'), path.join(APP_DIR, 'config.example.json')];
-  return candidates.find((p) => fs.existsSync(p)) || CONFIG_WRITE_PATH;
-})();
+/**
+ * Where config is read from RIGHT NOW: the user's own config.json (DATA_DIR / CONFIG_PATH) once it exists,
+ * otherwise the legacy project-folder config.json, otherwise config.example.json (read-only fallback).
+ * Evaluated on every call, so a config.json created later (e.g. by `sync-ics`) takes over immediately.
+ */
+export function resolveConfigPath() {
+  return CONFIG_CANDIDATES.find((p) => fs.existsSync(p)) || CONFIG_WRITE_PATH;
+}
+
+/** Every file that can become the active config (watched for changes), highest priority first. */
+export const CONFIG_CANDIDATES = [
+  CONFIG_WRITE_PATH,
+  path.join(APP_DIR, 'config.json'),
+  path.join(APP_DIR, 'config.example.json'),
+];
+
+export const CONFIG_PATH = resolveConfigPath();
 
 export const USER_DATA_DIR = path.join(DATA_DIR, '.browser-profile');
 export const AUTH_STATE_PATH = path.join(DATA_DIR, 'auth.json');

@@ -43,16 +43,12 @@ export class CodeManager {
     this.now = now;
     /** @type {Map<string, object>} */
     this.jobs = new Map();
-    this.semaphore = null;
-    this.semaphoreSize = 0;
+    this.semaphore = new Semaphore(getConfig().max_parallel_codes || 3);
   }
 
   #sem() {
-    const size = this.getConfig().max_parallel_codes || 3;
-    if (!this.semaphore || size !== this.semaphoreSize) {
-      this.semaphore = new Semaphore(size);
-      this.semaphoreSize = size;
-    }
+    // One limiter for the whole run: config reloads resize it, they never create a second one.
+    this.semaphore.setLimit(this.getConfig().max_parallel_codes || 3);
     return this.semaphore;
   }
 
@@ -154,17 +150,29 @@ export class CodeManager {
     const hourly = config.hourly_retry || {};
     if (!hourly.enabled) return this.#finish(job, 'failed', { reason: first.reason || 'not-recorded' });
 
-    const waitMs = msUntilNextHour(this.now(), config.timezone);
-    job.hourlyAt = new Date(this.now().getTime() + waitMs);
+    // The target is anchored to when the code was RECEIVED: a code that arrived at 10:59:50 must still get
+    // its 11:00 window even if the immediate phase only ended at 11:00:05.
+    const durationMs = (hourly.duration_minutes ?? 2) * 60_000;
+    const targetMs = job.receivedAt.getTime() + msUntilNextHour(job.receivedAt, config.timezone);
+    const windowEndMs = targetMs + durationMs;
+    job.hourlyAt = new Date(targetMs);
+    if (this.now().getTime() >= windowEndMs) {
+      log.warn(`❌ [KÓD LEJÁRT] "${job.code}": az órás ablak (${job.hourlyAt.toISOString()} + ${hourly.duration_minutes} perc) már lezárult.`);
+      return this.#finish(job, 'failed', { reason: first.reason || 'not-recorded' });
+    }
+
     job.state = 'waiting-hour';
+    const waitMs = Math.max(0, targetMs - this.now().getTime());
     log.info(
       `🕛 [KÓD ÜTEMEZVE] "${job.code}" nem lett rögzítve (${first.reason || 'nem nyílt meg'}) – újrapróbálás a következő egész órakor ` +
         `(${job.hourlyAt.toLocaleTimeString('hu-HU', { hour: '2-digit', minute: '2-digit', timeZone: config.timezone })}) + ${hourly.duration_minutes} perc ráadás.`
     );
-    await new Promise((resolve) => {
-      job.timer = setTimeout(resolve, waitMs);
-      job.controller.signal.addEventListener('abort', resolve, { once: true });
-    });
+    if (waitMs > 0) {
+      await new Promise((resolve) => {
+        job.timer = setTimeout(resolve, waitMs);
+        job.controller.signal.addEventListener('abort', resolve, { once: true });
+      });
+    }
     if (job.controller.signal.aborted) return;
 
     const liveConfig = this.getConfig();
@@ -175,13 +183,13 @@ export class CodeManager {
     }
 
     job.state = 'hourly';
-    const windowMs = (liveConfig.hourly_retry?.duration_minutes ?? 2) * 60_000;
-    log.info(`🕛 [ÓRÁS ÚJRAPRÓBA] "${job.code}" tesztelése ${liveConfig.hourly_retry?.duration_minutes ?? 2} percig...`);
+    const remainingMs = Math.max(0, windowEndMs - this.now().getTime());
+    log.info(`🕛 [ÓRÁS ÚJRAPRÓBA] "${job.code}" tesztelése még ${Math.ceil(remainingMs / 1000)} mp-ig...`);
     const second = await this.#loop(job, {
       label: 'EGÉSZ ÓRAKOR',
       maxAttempts: Infinity,
       intervalMs: (liveConfig.hourly_retry?.interval_seconds ?? 5) * 1000,
-      deadline: this.now().getTime() + windowMs,
+      deadline: windowEndMs,
     });
     if (second.success) return this.#succeed(job, second, 'hourly');
     this.#finish(job, 'failed', { reason: second.reason || 'not-recorded' });

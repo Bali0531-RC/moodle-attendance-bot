@@ -31,21 +31,34 @@ export class Mutex {
   }
 }
 
-/** Counting semaphore with abort support. */
+/** Counting semaphore with abort support and a limit that can change at runtime (config reloads). */
 export class Semaphore {
-  #free;
+  #limit;
+  #used = 0;
   #waiters = [];
   constructor(limit) {
-    this.#free = Math.max(1, limit | 0);
+    this.#limit = Math.max(1, limit | 0);
+  }
+  get limit() {
+    return this.#limit;
+  }
+  get used() {
+    return this.#used;
+  }
+  /** Lowering the limit never evicts running holders; it only blocks new leases until usage drops below it. */
+  setLimit(limit) {
+    this.#limit = Math.max(1, limit | 0);
+    this.#drain();
   }
   async acquire(signal) {
-    if (this.#free > 0) {
-      this.#free--;
+    if (this.#used < this.#limit && this.#waiters.length === 0) {
+      this.#used++;
       return true;
     }
     return new Promise((resolve) => {
       const waiter = () => {
         signal?.removeEventListener('abort', onAbort);
+        this.#used++;
         resolve(true);
       };
       const onAbort = () => {
@@ -58,9 +71,11 @@ export class Semaphore {
     });
   }
   release() {
-    const next = this.#waiters.shift();
-    if (next) next();
-    else this.#free++;
+    this.#used = Math.max(0, this.#used - 1);
+    this.#drain();
+  }
+  #drain() {
+    while (this.#used < this.#limit && this.#waiters.length > 0) this.#waiters.shift()();
   }
 }
 

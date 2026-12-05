@@ -188,20 +188,21 @@ async function runSelfTest() {
       throw new Error(`QR dekódolási eltérés: ${decodedUrl}`);
     }
 
-    const qrOk = await submitQrUrl(page, decodedUrl);
+    const qrOk = await submitQrUrl(page, decodedUrl, { moodle_base_url: base });
     if (!qrOk || !submittedFormData?.autoRecorded) {
       throw new Error('QR URL beküldés sikertelen');
     }
 
     // Test deduplication: sending a 2nd QR for the same sessid=777 should be skipped immediately
     submittedFormData = null;
-    await submitQrUrl(page, `${base}/mod/attendance/attendance.php?sessid=777&qrpass=SECONDQR`);
+    await submitQrUrl(page, `${base}/mod/attendance/attendance.php?sessid=777&qrpass=SECONDQR`, { moodle_base_url: base });
     if (submittedFormData !== null) {
       throw new Error('Deduplikáció hiba: újra megnyitotta ugyanazt a sessid-t!');
     }
 
     // Test course_schedules rejection: sessid=5303 belongs to course 586640 (Prog 1), which is only allowed on Friday 18:00-20:00
     const restrictedConfig = {
+      moodle_base_url: base,
       timezone: 'Europe/Budapest',
       course_schedules: {
         [`${base}/mod/attendance/view.php?id=586640`]: {
@@ -223,7 +224,7 @@ async function runSelfTest() {
     const whitelistRejected = await submitQrUrl(
       page,
       `${base}/mod/attendance/attendance.php?sessid=5309&qrpass=FASTQR`,
-      { attendance_urls: [`${base}/mod/attendance/view.php?id=596153`] }
+      { moodle_base_url: base, attendance_urls: [`${base}/mod/attendance/view.php?id=596153`] }
     );
     if (whitelistRejected !== false || submittedFormData !== null) {
       throw new Error('Whitelist szűrés hiba: nem tiltotta le az előteljesített tárgyat (sessid=5309)!');

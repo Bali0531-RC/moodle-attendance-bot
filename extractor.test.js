@@ -8,6 +8,11 @@ test('AI_PROVIDER=none -> nincs hitelesítő, csak regex', () => {
   assert.equal(getAiCredentials({ AI_PROVIDER: 'none', AI_API_KEY: 'x' }), null);
 });
 
+test('AI_PROVIDER nélkül sosem választ szolgáltatót (opt-in)', () => {
+  assert.equal(getAiCredentials({ AI_API_KEY: 'k' }), null);
+  assert.equal(getAiCredentials({ COPILOT_TOKEN: 't' }), null);
+});
+
 test('szolgáltató-feloldás', () => {
   assert.equal(getAiCredentials({ AI_PROVIDER: 'openai', AI_API_KEY: 'k' }).baseUrl, 'https://api.openai.com/v1');
   const gh = getAiCredentials({ AI_PROVIDER: 'github-models', GITHUB_TOKEN: 't' });

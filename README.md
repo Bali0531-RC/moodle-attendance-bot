@@ -177,7 +177,9 @@ Az AI **csak** akkor kell, ha a kód mondatba ágyazva jön (*"srácok felírtá
 | `github-models` | **Hivatalos** GitHub Models: `GITHUB_MODELS_TOKEN` (vagy `GITHUB_TOKEN`, `models:read` joggal) |
 | `copilot` | ⚠️ **Nem hivatalos** Copilot végpont (VS Code kliensnek adja ki magát) – a GitHub feltételeibe ütközhet, saját felelősségre. Belépés: `copilot-login` a terminálban |
 
-Az OpenCode tokenjének automatikus átvétele **ki van kapcsolva**; csak `ALLOW_OPENCODE_TOKEN=true` esetén működik.
+Az AI **mindig opt-in**: `AI_PROVIDER` nélkül sosem megy külső hívás, akkor sem, ha van `AI_API_KEY` vagy mentett Copilot token. Az OpenCode tokenjének automatikus átvétele szintén **ki van kapcsolva**; csak `ALLOW_OPENCODE_TOKEN=true` esetén működik.
+
+**Biztonság:** a QR-kódokból / chat linkekből csak a `moodle_base_url` origin alatti `/mod/attendance/` linkek kerülnek a bejelentkezett Moodle fülre; a bot csak a `messenger_group_url`-ben megadott csoport üzeneteit dolgozza fel.
 
 ### C) Állapot ellenőrzése és mentés (`status` & `save`)
 Írd be a terminálba:
@@ -189,6 +191,8 @@ Ha azt látod, hogy `📌 Messenger Session: 🟢 BELÉPVE (c_user & xs OK)` és
 save
 exit
 ```
+> ℹ️ Az `auth.json` sütiket és localStorage-t állít vissza induláskor. A Messenger E2EE kulcsai IndexedDB-ben vannak, amit Playwright nem tud meglévő profilba visszaírni – ezek költöztetéséhez a **`.browser-profile/`** mappát is másold át.
+
 Ez létrehozza a hordozható **`auth.json`** (sütik + IndexedDB), **`.passkeys.json`** (FIDO2 privát kulcs) és – ha használod – **`.copilot-token.json`** fájlokat (mind `0600` jogokkal).
 
 ---
