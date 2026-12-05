@@ -1,11 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_PATH = path.join(__dirname, 'config.json');
-const AUTH_PATH = path.join(__dirname, 'auth.json');
-const ICS_CACHE_PATH = path.join(__dirname, '.neptun-calendar.ics');
+import { AUTH_STATE_PATH as AUTH_PATH, CONFIG_PATH, CONFIG_WRITE_PATH, ICS_CACHE_PATH } from './paths.js';
+import { log } from './logger.js';
+import { writeSecretFileSync } from './util.js';
 
 const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -189,7 +187,7 @@ export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 1
     throw new Error('Nincs megadva Neptun .ics URL!');
   }
 
-  console.log(`📥 Neptun órarend (.ics) letöltése...\n   URL: ${icsUrl.slice(0, 85)}...`);
+  log.info(`📥 Neptun órarend (.ics) letöltése...\n   URL: ${icsUrl.slice(0, 85)}...`);
   const res = await fetch(icsUrl);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} hiba az .ics letöltésekor`);
@@ -200,11 +198,11 @@ export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 1
     throw new Error('A letöltött fájl nem érvényes iCalendar (.ics) formátumú!');
   }
 
-  fs.writeFileSync(ICS_CACHE_PATH, icsText, 'utf-8');
+  writeSecretFileSync(ICS_CACHE_PATH, icsText);
 
   const timeZone = cfg.timezone || 'Europe/Budapest';
   const events = parseNeptunIcsEvents(icsText, timeZone);
-  console.log(`✅ ${events.length} db órarendi esemény (VEVENT) beolvasva a Neptunból!`);
+  log.info(`✅ ${events.length} db órarendi esemény (VEVENT) beolvasva a Neptunból!`);
 
   const courseMap = new Map();
   for (const ev of events) {
@@ -228,7 +226,7 @@ export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 1
     entry.slots.get(slotKey).dates.add(ev.dateStr);
   }
 
-  console.log('\n🔍 Moodle `attendance_urls` tárgyak párosítása a Neptun órarenddel...');
+  log.info('\n🔍 Moodle `attendance_urls` tárgyak párosítása a Neptun órarenddel...');
   const moodleTitles = await fetchMoodleCourseTitles(cfg.attendance_urls || []);
   const hasMoodleAuth = moodleTitles.size > 0;
 
@@ -252,7 +250,7 @@ export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 1
 
     // If we know the user's Moodle attendance_urls titles, skip courses that the user deliberately omitted from attendance_urls!
     if (hasMoodleAuth && !matchedMoodleUrl) {
-      console.log(`   ⏭️  ${neptunName.padEnd(42)} -> Kihagyva (nincs benne az attendance_urls listádban)`);
+      log.info(`   ⏭️  ${neptunName.padEnd(42)} -> Kihagyva (nincs benne az attendance_urls listádban)`);
       continue;
     }
 
@@ -296,7 +294,7 @@ export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 1
     const winStr = windows
       .map((w) => `${w.day} ${w.start}-${w.end}${w.dates ? ` [${w.dates.length} alkalom - A/B hét]` : ''}`)
       .join(', ');
-    console.log(
+    log.info(
       `   ✅ ${neptunName.padEnd(42)} -> ${matchedMoodleUrl ? `Moodle ID=${matchedMoodleUrl.split('id=')[1]}` : neptunName} | ${winStr}`
     );
   }
@@ -315,15 +313,16 @@ export async function syncNeptunIcsToConfig(icsUrlInput, bufferBeforeMinutes = 1
   cfg.active_schedule = newActiveSchedule;
   cfg.course_schedules = newCourseSchedules;
 
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + '\n', 'utf-8');
-  console.log(`\n🎉 [ÓRAREND EXPORT KÉSZ] A config.json automatikusan frissítve a Neptun .ics alapján (A/B hetes dátumokkal együtt)!`);
+  // config.json may contain the personal Neptun feed URL / PIN -> owner-only file
+  writeSecretFileSync(CONFIG_WRITE_PATH, JSON.stringify(cfg, null, 2) + '\n');
+  log.info(`\n🎉 [ÓRAREND EXPORT KÉSZ] A config.json automatikusan frissítve a Neptun .ics alapján (A/B hetes dátumokkal együtt)!`);
   return cfg;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const argUrl = process.argv[2];
   syncNeptunIcsToConfig(argUrl).catch((err) => {
-    console.error('❌ Hiba az .ics szinkronizálásakor:', err.message);
+    log.error('❌ Hiba az .ics szinkronizálásakor:', err.message);
     process.exit(1);
   });
 }

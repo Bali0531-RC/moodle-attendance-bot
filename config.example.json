@@ -5,19 +5,37 @@
   "keep_alive_minutes": 10,
   "retry_if_not_open_seconds": 20,
   "retry_max_attempts": 35,
+  "max_parallel_codes": 3,
+  "hourly_retry": {
+    "enabled": true,
+    "duration_minutes": 2,
+    "interval_seconds": 5
+  },
   "timezone": "Europe/Budapest",
   "active_schedule": {
     "Monday": [
-      { "start": "09:30", "end": "12:00" }
+      {
+        "start": "09:30",
+        "end": "12:00"
+      }
     ],
     "Tuesday": [
-      { "start": "07:30", "end": "14:00" }
+      {
+        "start": "07:30",
+        "end": "14:00"
+      }
     ],
     "Wednesday": [
-      { "start": "07:30", "end": "12:00" }
+      {
+        "start": "07:30",
+        "end": "12:00"
+      }
     ],
     "Thursday": [
-      { "start": "09:30", "end": "16:00" }
+      {
+        "start": "09:30",
+        "end": "16:00"
+      }
     ],
     "Friday": [],
     "Saturday": [],
@@ -33,7 +51,11 @@
       "name": "Programozás 1 gyakorlat (Opcionális: csak a saját csoportom idősávjában fogadja el a QR-t!)",
       "buffer_before_minutes": 10,
       "windows": [
-        { "day": "Wednesday", "start": "08:00", "end": "10:00" }
+        {
+          "day": "Wednesday",
+          "start": "08:00",
+          "end": "10:00"
+        }
       ]
     }
   }

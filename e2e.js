@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { chromium } from 'playwright';
 import { decodeQrFromBuffer } from './qr.js';
-import { extractSixCharCode } from './extractor.js';
+import { extractSixCharCode, getAiCredentials } from './extractor.js';
 import { submitQrUrl, submitSixCharCodeAcrossLinks } from './moodle.js';
 import { checkActiveSchedule, checkCourseSchedule } from './schedule.js';
 
@@ -19,13 +19,18 @@ async function runSelfTest() {
     { msg: 'ic7uoe', context: [], expected: 'ic7uoe' },
     { msg: 'a mai kód: ab12cd', context: [], expected: 'ab12cd' },
     { msg: 'sziasztok valaki küldte már?', context: [], expected: null },
-    { msg: 'hupszi', context: ['ez prog1 lett'], expected: null },
+    // csak AI-jal különböztethető meg a sima szótól
+    { msg: 'hupszi', context: ['ez prog1 lett'], expected: null, needsAi: true },
     { msg: 'beírták táblára: 9k4m2p', context: [], expected: '9k4m2p' },
     { msg: 'srácok a táblára felírták hogy m8p4k1 siessetek', context: [], expected: 'm8p4k1' },
     { msg: 'ma délután megyek boltba venni kenyeret', context: [], expected: null },
   ];
 
   for (const c of cases) {
+    if (c.needsAi && !getAiCredentials()) {
+      console.log(`   Üzenet: "${c.msg}" -> kihagyva (nincs AI beállítva)`);
+      continue;
+    }
     const got = await extractSixCharCode(c.msg, c.context);
     console.log(`   Üzenet: "${c.msg}" -> Kinyert: ${got} (Várt: ${c.expected})`);
     if (got !== c.expected) throw new Error(`Kód kinyerési hiba: ${got} !== ${c.expected}`);

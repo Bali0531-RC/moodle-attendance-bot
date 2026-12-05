@@ -1,15 +1,16 @@
 {
   "name": "moodle-attendance-bot",
   "version": "1.0.0",
-  "description": "",
+  "description": "Real-time Moodle attendance bot: reads QR codes and 6-character codes from a Messenger group and submits them (parallel code jobs, hourly retry, push notifications).",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "sync-ics": "node sync-ics.js",
-    "test": "node test.js"
+    "test": "node --test",
+    "test:e2e": "node e2e.js"
   },
   "keywords": [],
-  "author": "",
+  "author": "Bali0531-RC",
   "license": "ISC",
   "devEngines": {
     "packageManager": {
@@ -28,5 +29,8 @@
     "pngjs": "^7.0.0",
     "sharp": "^0.35.5",
     "zxing-wasm": "^3.1.6"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
