@@ -1,4 +1,7 @@
 import { checkCourseSchedule } from './schedule.js';
+import { realAttendanceUrls } from './config.js';
+import { log } from './logger.js';
+import { Mutex, sleep } from './util.js';
 
 /**
  * Handles Moodle Attendance submission for both:
@@ -25,6 +28,29 @@ const inFlightSessionIds = new Set();
 const sessionToCourseCache = new Map(); // sessid -> { attendanceId, courseId, title }
 let qrPreemptCount = 0; // > 0 whenever a high-priority QR submission is running
 
+/**
+ * The shared "main" Moodle tab is used by QR submissions, session probes and the keep-alive.
+ * Everything that navigates it must go through this lock so they never yank the page away from each other.
+ * (6-character code jobs use their own tabs, so they run fully in parallel.)
+ */
+const mainPageLock = new Mutex();
+export function withMainPageLock(fn) {
+  return mainPageLock.run(fn);
+}
+
+/**
+ * Chat content is untrusted: only ever hand the authenticated Moodle tab an attendance URL on the configured Moodle origin.
+ */
+export function isTrustedAttendanceUrl(url, config = {}) {
+  try {
+    const target = new URL(url);
+    if (!/^https?:$/.test(target.protocol) || !config.moodle_base_url) return false;
+    return target.origin === new URL(config.moodle_base_url).origin && target.pathname.includes('/mod/attendance/');
+  } catch {
+    return false;
+  }
+}
+
 export function isQrRunning() {
   return qrPreemptCount > 0;
 }
@@ -45,6 +71,14 @@ async function inspectMoodlePageOutcome(page) {
         .map((el) => el.innerText.replace(/\s+/g, ' ').trim())
         .filter(Boolean);
 
+      const errorAlerts = [
+        ...document.querySelectorAll(
+          '.alert-danger, .alert-error, .alert-warning, .errormessage, .box.errorbox, .invalid-feedback, .form-control-feedback, [id^="id_error_"]'
+        ),
+      ]
+        .map((el) => el.innerText.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+
       const mainText = (
         document.querySelector('#region-main, [role="main"]')?.innerText ||
         document.body?.innerText ||
@@ -54,7 +88,7 @@ async function inspectMoodlePageOutcome(page) {
         .replace(/\s+/g, ' ')
         .trim();
 
-      return { heading, alerts, mainText: mainText.slice(0, 350) };
+      return { heading, alerts, errorAlerts, mainText: mainText.slice(0, 350) };
     });
 
     const combined = `${info.heading} | ${info.alerts.join(' | ')} | ${info.mainText}`;
@@ -71,12 +105,19 @@ async function inspectMoodlePageOutcome(page) {
       return { status: 'already_recorded', success: true, message: cleanSummary };
     }
 
+    // Errors are only trusted when they come from Moodle's error elements (or the page heading) –
+    // never from arbitrary page text, so a course description containing "closed" can't fake a failure.
+    const errorText = [info.heading, ...(info.errorAlerts ?? info.alerts)].join(' | ');
     if (
-      /incorrect|helytelen|hibás|invalid|expired|lejárt|nem érvényes|not allowed|nincs jogosultság|closed|lezárult/i.test(
-        combined
+      /incorrect|helytelen|hibás|invalid|expired|lejárt|nem érvényes|érvénytelen|not allowed|nincs jogosultság|closed|lezárult|wrong/i.test(
+        errorText
       )
     ) {
-      return { status: 'error', success: false, message: cleanSummary };
+      const wrongCode =
+        /(incorrect|helytelen|hibás|invalid|wrong|érvénytelen|nem megfelel)[^|]{0,40}(password|jelszó|kód|code)|(password|jelszó|kód|code)[^|]{0,40}(incorrect|helytelen|hibás|invalid|wrong|érvénytelen)/i.test(
+          errorText
+        );
+      return { status: 'error', success: false, wrongCode, message: cleanSummary };
     }
 
     return { status: 'unknown', success: false, message: cleanSummary };
@@ -137,7 +178,7 @@ async function resolveCourseFromSessId(moodlePage, qrUrl, sessId) {
 
   // 2. Browser fallback: if MoodleSession expired, `request.get` hits Microsoft OIDC `response_mode=form_post` (which needs browser JS auto-submit)
   try {
-    console.log(`🔄 [SESSID FELOLDÁS] Session frissítés és tárgy azonosítása böngészőben (qrpass nélkül): sessid=${sessId}...`);
+    log.info(`🔄 [SESSID FELOLDÁS] Session frissítés és tárgy azonosítása böngészőben (qrpass nélkül): sessid=${sessId}...`);
     await moodlePage.goto(probeUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
     await ensureMoodleLoggedIn(moodlePage, probeUrl);
 
@@ -153,7 +194,7 @@ async function resolveCourseFromSessId(moodlePage, qrUrl, sessId) {
       return info;
     }
   } catch (err) {
-    console.warn(`⚠️ [SESSID FELOLDÁS HIBA] ${err.message}`);
+    log.warn(`⚠️ [SESSID FELOLDÁS HIBA] ${err.message}`);
   }
 
   return null;
@@ -182,7 +223,7 @@ export async function ensureMoodleLoggedIn(page, targetUrlAfterLogin = null) {
 
     if (!isLoginPage) return true;
 
-    console.log('🔐 [KCA AUTO-LOGIN] Moodle bejelentkezési oldal / lejárt session észlelve, automatikus KCA/Microsoft beléptetés...');
+    log.info('🔐 [KCA AUTO-LOGIN] Moodle bejelentkezési oldal / lejárt session észlelve, automatikus KCA/Microsoft beléptetés...');
 
     const kcaButtonSelectors = [
       'a[href*="auth/oidc"]',
@@ -199,7 +240,7 @@ export async function ensureMoodleLoggedIn(page, targetUrlAfterLogin = null) {
     for (const sel of kcaButtonSelectors) {
       const btn = page.locator(sel).first();
       if ((await btn.count()) > 0 && (await btn.isVisible())) {
-        console.log(`   -> Kattintás a belépés gombra: ${sel}`);
+        log.info(`   -> Kattintás a belépés gombra: ${sel}`);
         await Promise.all([
           page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {}),
           btn.click(),
@@ -212,7 +253,7 @@ export async function ensureMoodleLoggedIn(page, targetUrlAfterLogin = null) {
     for (const sel of kcaButtonSelectors.slice(0, 8)) {
       const btn = page.locator(sel).first();
       if ((await btn.count()) > 0 && (await btn.isVisible())) {
-        console.log(`   -> Kattintás a KCA / SSO gombra: ${sel}`);
+        log.info(`   -> Kattintás a KCA / SSO gombra: ${sel}`);
         await Promise.all([
           page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {}),
           btn.click(),
@@ -227,7 +268,7 @@ export async function ensureMoodleLoggedIn(page, targetUrlAfterLogin = null) {
         .locator('div[data-test-id], .table[role="button"], div.tile-container div[role="listitem"]')
         .first();
       if ((await accountTile.count()) > 0 && (await accountTile.isVisible())) {
-        console.log('   -> Microsoft fiók kiválasztása...');
+        log.info('   -> Microsoft fiók kiválasztása...');
         await Promise.all([
           page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {}),
           accountTile.click(),
@@ -238,7 +279,7 @@ export async function ensureMoodleLoggedIn(page, targetUrlAfterLogin = null) {
         .locator('#idSIButton9, input[type="submit"][value="Yes"], input[type="submit"][value="Igen"]')
         .first();
       if ((await staySignedInBtn.count()) > 0 && (await staySignedInBtn.isVisible())) {
-        console.log('   -> "Bejelentkezve marad? -> Igen" elfogadása...');
+        log.info('   -> "Bejelentkezve marad? -> Igen" elfogadása...');
         await Promise.all([
           page.waitForLoadState('domcontentloaded', { timeout: 12000 }).catch(() => {}),
           staySignedInBtn.click(),
@@ -253,10 +294,10 @@ export async function ensureMoodleLoggedIn(page, targetUrlAfterLogin = null) {
       await page.goto(targetUrlAfterLogin, { waitUntil: 'domcontentloaded', timeout: 10000 });
     }
 
-    console.log('✅ [KCA AUTO-LOGIN] Sikeres visszalépés!');
+    log.info('✅ [KCA AUTO-LOGIN] Sikeres visszalépés!');
     return true;
   } catch (err) {
-    console.warn(`⚠️ [KCA AUTO-LOGIN] Hiba a visszaléptetés közben: ${err.message}`);
+    log.warn(`⚠️ [KCA AUTO-LOGIN] Hiba a visszaléptetés közben: ${err.message}`);
     return false;
   }
 }
@@ -334,6 +375,7 @@ async function fillAttendanceFormIfPresent(page, code = null) {
       return {
         success: false,
         status: afterOutcome.status,
+        rejected: Boolean(afterOutcome.wrongCode),
         detail: `A Moodle nem erősítette meg a mentést. Válasz: "${afterOutcome.message}"`,
       };
     }
@@ -352,18 +394,22 @@ async function fillAttendanceFormIfPresent(page, code = null) {
  * FAST PATH (< 1 sec) with Priority, Deduplication, and Course Schedule Verification!
  */
 export async function submitQrUrl(moodlePage, qrUrl, config = {}) {
+  if (!isTrustedAttendanceUrl(qrUrl, config)) {
+    log.warn(`🛑 [QR SKIPPELVE - NEM MEGBÍZHATÓ URL] Csak a moodle_base_url (${config.moodle_base_url || 'nincs megadva'}) alatti /mod/attendance/ linkek engedélyezettek, kihagyva.`);
+    return false;
+  }
   const sessMatch = qrUrl.match(/[?&]sessid=(\d+)/i);
   const sessId = sessMatch ? sessMatch[1] : null;
 
   // 1. Deduplication check: if this sessid was already recorded or is currently being opened, skip immediately!
   if (sessId && completedSessionIds.has(sessId)) {
-    console.log(
+    log.info(
       `⏭️ [QR DEDUPE] A(z) sessid=${sessId} órára már rögzítve van a jelenléted, további QR kód átugrása!`
     );
     return true;
   }
   if (sessId && inFlightSessionIds.has(sessId)) {
-    console.log(`⏭️ [QR DEDUPE] A(z) sessid=${sessId} megnyitása már folyamatban van, duplikált kérés átugrása!`);
+    log.info(`⏭️ [QR DEDUPE] A(z) sessid=${sessId} megnyitása már folyamatban van, duplikált kérés átugrása!`);
     return false;
   }
 
@@ -372,77 +418,78 @@ export async function submitQrUrl(moodlePage, qrUrl, config = {}) {
 
   const t0 = Date.now();
   try {
-    // 2. Verify via `sessid` that:
-    //    a) The QR belongs to one of the user's configured `attendance_urls` (prevents submitting attendance for pre-completed courses like Prog 1!)
-    //    b) If the course has `course_schedules` restrictions, we are currently inside the user's group time window!
-    if (sessId) {
-      const configuredIds = new Set(
-        (config.attendance_urls || [])
-          .filter((u) => u && !u.includes('moodle.egyetem.hu'))
-          .map((u) => u.match(/[?&]id=(\d+)/i)?.[1])
-          .filter(Boolean)
-      );
-      const hasCourseSchedules =
-        config.course_schedules && Object.keys(config.course_schedules).length > 0;
+    return await withMainPageLock(async () => {
+      // 2. Verify via `sessid` that:
+      //    a) The QR belongs to one of the user's configured `attendance_urls` (prevents submitting attendance for pre-completed courses like Prog 1!)
+      //    b) If the course has `course_schedules` restrictions, we are currently inside the user's group time window!
+      if (sessId) {
+        const configuredIds = new Set(
+          realAttendanceUrls(config)
+            .map((u) => u.match(/[?&]id=(\d+)/i)?.[1])
+            .filter(Boolean)
+        );
+        const hasCourseSchedules =
+          config.course_schedules && Object.keys(config.course_schedules).length > 0;
 
-      if (configuredIds.size > 0 || hasCourseSchedules) {
-        const courseInfo = await resolveCourseFromSessId(moodlePage, qrUrl, sessId);
-        const attId = courseInfo?.attendanceId;
-        const checkId = attId || courseInfo?.courseId;
+        if (configuredIds.size > 0 || hasCourseSchedules) {
+          const courseInfo = await resolveCourseFromSessId(moodlePage, qrUrl, sessId);
+          const attId = courseInfo?.attendanceId;
+          const checkId = attId || courseInfo?.courseId;
 
-        // Strict fail-closed protection: if `attendance_urls` whitelist is configured, NEVER submit a QR whose course couldn't be verified!
-        if (configuredIds.size > 0) {
-          if (!attId) {
-            console.warn(
-              `\n🛑 [QR SKIPPELVE - ISMERETLEN TÁRGY!] sessid=${sessId} -> Nem sikerült azonosítani a tárgyat (vagy nincs hozzáférésed a kurzushoz), biztonsági okból kihagyva!`
-            );
-            return false;
+          // Strict fail-closed protection: if `attendance_urls` whitelist is configured, NEVER submit a QR whose course couldn't be verified!
+          if (configuredIds.size > 0) {
+            if (!attId) {
+              log.warn(
+                `\n🛑 [QR SKIPPELVE - ISMERETLEN TÁRGY!] sessid=${sessId} -> Nem sikerült azonosítani a tárgyat (vagy nincs hozzáférésed a kurzushoz), biztonsági okból kihagyva!`
+              );
+              return false;
+            }
+            if (!configuredIds.has(String(attId))) {
+              log.info(
+                `\n🛑 [QR SKIPPELVE - NINCS A TÁRGYAID KÖZÖTT!] sessid=${sessId} -> Attendance ID: ${attId} (Course ID: ${courseInfo.courseId})\n   Indok: Ez a tárgy nincs benne az attendance_urls listádban (pl. előteljesített / nem felvett tárgy)!`
+              );
+              return false;
+            }
           }
-          if (!configuredIds.has(String(attId))) {
-            console.log(
-              `\n🛑 [QR SKIPPELVE - NINCS A TÁRGYAID KÖZÖTT!] sessid=${sessId} -> Attendance ID: ${attId} (Course ID: ${courseInfo.courseId})\n   Indok: Ez a tárgy nincs benne az attendance_urls listádban (pl. előteljesített / nem felvett tárgy)!`
-            );
-            return false;
-          }
-        }
 
-        // 2/B: Check `course_schedules` (including A/B week exact dates & -15 min pre-class buffer)
-        if (hasCourseSchedules && checkId) {
-          const courseCheck = checkCourseSchedule(config, checkId);
-          if (!courseCheck.allowed) {
-            console.log(
-              `\n🛑 [QR SKIPPELVE - MÁS CSOPORT ÓRÁJA!] sessid=${sessId} -> Tárgy ID: ${checkId}\n   Indok: ${courseCheck.reason}`
-            );
-            return false;
-          } else if (courseCheck.courseName) {
-            console.log(`✅ [CSOPORT ELLENŐRZÉS OK] ${courseCheck.reason}`);
+          // 2/B: Check `course_schedules` (including A/B week exact dates & -15 min pre-class buffer)
+          if (hasCourseSchedules && checkId) {
+            const courseCheck = checkCourseSchedule(config, checkId);
+            if (!courseCheck.allowed) {
+              log.info(
+                `\n🛑 [QR SKIPPELVE - MÁS CSOPORT ÓRÁJA!] sessid=${sessId} -> Tárgy ID: ${checkId}\n   Indok: ${courseCheck.reason}`
+              );
+              return false;
+            } else if (courseCheck.courseName) {
+              log.info(`✅ [CSOPORT ELLENŐRZÉS OK] ${courseCheck.reason}`);
+            }
           }
         }
       }
-    }
 
-    console.log(`\n⚡ [QR-GYORSÍTÓ] Link megnyitása: ${qrUrl}`);
-    await moodlePage.goto(qrUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
-    await ensureMoodleLoggedIn(moodlePage, qrUrl);
+      log.info(`\n⚡ [QR-GYORSÍTÓ] Link megnyitása: ${qrUrl}`);
+      await moodlePage.goto(qrUrl, { waitUntil: 'domcontentloaded', timeout: 8000 });
+      await ensureMoodleLoggedIn(moodlePage, qrUrl);
 
-    const urlCodeMatch = qrUrl.match(/[?&](?:qrpass|studentpassword|pass)=([^&]+)/i);
-    const extractedCode = urlCodeMatch ? decodeURIComponent(urlCodeMatch[1]) : null;
+      const urlCodeMatch = qrUrl.match(/[?&](?:qrpass|studentpassword|pass)=([^&]+)/i);
+      const extractedCode = urlCodeMatch ? decodeURIComponent(urlCodeMatch[1]) : null;
 
-    const res = await fillAttendanceFormIfPresent(moodlePage, extractedCode);
-    const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
+      const res = await fillAttendanceFormIfPresent(moodlePage, extractedCode);
+      const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
 
-    if (res.status === 'already_recorded') {
-      if (sessId) completedSessionIds.add(sessId);
-      console.log(`ℹ️ [QR Megerősítve - ${elapsed}s] ${res.detail}`);
-    } else if (res.success) {
-      if (sessId) completedSessionIds.add(sessId);
-      console.log(`✅ [QR SIKER - ${elapsed}s] ${res.detail}`);
-    } else {
-      console.warn(`⚠️ [QR ELUTASÍTVA / HIBA - ${elapsed}s] ${res.detail}`);
-    }
-    return res.success;
+      if (res.status === 'already_recorded') {
+        if (sessId) completedSessionIds.add(sessId);
+        log.info(`ℹ️ [QR Megerősítve - ${elapsed}s] ${res.detail}`);
+      } else if (res.success) {
+        if (sessId) completedSessionIds.add(sessId);
+        log.info(`✅ [QR SIKER - ${elapsed}s] ${res.detail}`);
+      } else {
+        log.warn(`⚠️ [QR ELUTASÍTVA / HIBA - ${elapsed}s] ${res.detail}`);
+      }
+      return res.success;
+    });
   } catch (err) {
-    console.error(`❌ [QR HIBA] Nem sikerült megnyitni a QR linket: ${err.message}`);
+    log.error(`❌ [QR HIBA] Nem sikerült megnyitni a QR linket: ${err.message}`);
     return false;
   } finally {
     if (sessId) inFlightSessionIds.delete(sessId);
@@ -451,106 +498,129 @@ export async function submitQrUrl(moodlePage, qrUrl, config = {}) {
 }
 
 /**
- * 6-CHAR CODE PATH: Loops through configured attendance_urls (skipping courses outside their `course_schedules` window!).
- * Automatically yields/pauses if a high-priority QR code arrives mid-scan!
+ * 6-CHAR CODE PATH – ONE pass: opens every eligible course (skipping courses outside their `course_schedules` window)
+ * on the given tab and tries `code` wherever an attendance form is open.
+ *
+ * It runs on a tab of its own, so any number of codes can be tried in parallel with each other and with QR submissions.
+ * Retrying / scheduling lives in `CodeManager` (codes.js).
+ *
+ * @returns {Promise<{success: boolean, rejected?: boolean, allRejected?: boolean, formSeen?: boolean, noEligible?: boolean, fatal?: boolean, aborted?: boolean, reason?: string}>}
  */
-export async function submitSixCharCodeAcrossLinks(moodlePage, code, config) {
-  const urls = (config.attendance_urls || []).filter(
-    (u) => u && !u.includes('moodle.egyetem.hu')
-  );
+export async function attemptCodeAcrossLinks(page, code, config, { signal, attemptNo = 1 } = {}) {
+  const urls = realAttendanceUrls(config);
 
   if (urls.length === 0) {
-    console.warn(
+    log.warn(
       `⚠️ [MOODLE] Kód észlelve (${code}), de még a minta linkek vannak a config.json-ban! Írd át a saját tárgyaid linkjére.`
     );
-    return false;
+    return { success: false, fatal: true, reason: 'no-attendance-urls' };
   }
 
+  // Filter out courses that have a restricted group schedule in `course_schedules` and aren't currently active
+  const eligibleUrls = [];
+  for (const u of urls) {
+    const check = checkCourseSchedule(config, u);
+    if (check.allowed) {
+      eligibleUrls.push(u);
+    } else if (attemptNo === 1) {
+      log.info(`⏭️ [TÁRGY KIHAGYVA] ${u} -> ${check.reason}`);
+    }
+  }
+
+  if (eligibleUrls.length === 0) {
+    log.info('⏸️ [NINCS AKTÍV TÁRGY] Jelenleg egyik tárgyad sincs a megengedett csoport-idősávban.');
+    return { success: false, noEligible: true, reason: 'no-eligible-course' };
+  }
+
+  let formsSeen = 0;
+  let formsRejected = 0;
+
+  let considered = 0;
+  for (const courseUrl of eligibleUrls) {
+    if (signal?.aborted) return { success: false, aborted: true, reason: 'cancelled' };
+
+    // The pass can take a while: re-check this course's group window right before touching it.
+    if (!checkCourseSchedule(config, courseUrl).allowed) {
+      log.info(`⏭️ [TÁRGY KIHAGYVA - IDŐSÁV LEZÁRULT] ${courseUrl}`);
+      continue;
+    }
+    considered++;
+
+    try {
+      await page.goto(courseUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
+      await ensureMoodleLoggedIn(page, courseUrl);
+
+      let submitLink = null;
+      for (const sel of SUBMIT_LINK_SELECTORS) {
+        const loc = page.locator(sel).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible())) {
+          submitLink = loc;
+          break;
+        }
+      }
+      if (!submitLink) continue;
+
+      const href = await submitLink.getAttribute('href');
+      const sessMatch = href?.match(/[?&]sessid=(\d+)/i);
+      const sessId = sessMatch ? sessMatch[1] : null;
+
+      if (sessId && completedSessionIds.has(sessId)) {
+        log.info(`ℹ️ [KORÁBBAN MEGERŐSÍTVE] ${courseUrl} (sessid=${sessId}): más tárgyak keresése folytatódik.`);
+        continue;
+      }
+
+      // ...and again after navigation / possible SSO login, immediately before submitting.
+      if (!checkCourseSchedule(config, courseUrl).allowed) {
+        log.info(`⏭️ [TÁRGY KIHAGYVA - IDŐSÁV LEZÁRULT BELÉPÉS KÖZBEN] ${courseUrl}`);
+        considered--;
+        continue;
+      }
+
+      log.info(`🎯 [TALÁLAT] Aktív jelenlét űrlap megtalálva itt: ${courseUrl}`);
+
+      await Promise.all([
+        page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {}),
+        submitLink.click(),
+      ]);
+
+      const res = await fillAttendanceFormIfPresent(page, code);
+      formsSeen++;
+      if (res.success) {
+        if (sessId) completedSessionIds.add(sessId);
+        log.info(`🎉 [SIKER] "${code}" -> ${res.detail}`);
+        return { success: true, formSeen: true };
+      }
+      if (res.rejected) formsRejected++;
+      log.warn(`⚠️ [FIGYELEM] Űrlap megvolt, de: ${res.detail} (${href})`);
+    } catch (err) {
+      log.warn(`⚠️ [LINK HIBA] ${courseUrl}: ${err.message}`);
+    }
+  }
+
+  // "allRejected": every course had an open form and Moodle said the password is wrong everywhere.
+  // If some course had no open form yet, the code might still be meant for that one -> not a strike.
+  const allRejected = formsSeen > 0 && formsRejected === formsSeen && formsSeen === considered;
+  return { success: false, formSeen: formsSeen > 0, rejected: formsRejected > 0, allRejected, reason: 'not-recorded' };
+}
+
+/**
+ * Convenience wrapper (CLI / tests): retries `attemptCodeAcrossLinks` on ONE tab with the classic
+ * `retry_max_attempts` / `retry_if_not_open_seconds` settings. The bot itself uses `CodeManager`.
+ */
+export async function submitSixCharCodeAcrossLinks(moodlePage, code, config, { signal } = {}) {
   const maxAttempts = config.retry_max_attempts || 35;
   const retryWaitMs = (config.retry_if_not_open_seconds || 20) * 1000;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    // Filter out courses that have a restricted group schedule in `course_schedules` and aren't currently active
-    const eligibleUrls = [];
-    for (const u of urls) {
-      const check = checkCourseSchedule(config, u);
-      if (check.allowed) {
-        eligibleUrls.push(u);
-      } else if (attempt === 1) {
-        console.log(`⏭️ [TÁRGY KIHAGYVA] ${u} -> ${check.reason}`);
-      }
-    }
-
-    if (eligibleUrls.length === 0) {
-      console.log(`⏸️ [NINCS AKTÍV TÁRGY] Jelenleg egyik tárgyad sincs a megengedett csoport-idősávban.`);
-      return false;
-    }
-
-    console.log(
-      `\n🔍 [KÓD KERESÉS #${attempt}/${maxAttempts}] "${code}" próbálása ${eligibleUrls.length} tárgy linken...`
-    );
-
-    for (const courseUrl of eligibleUrls) {
-      // Yield immediately if a fast QR code arrived!
-      while (isQrRunning()) {
-        console.log('⚡ [PRIORITÁS] 6-jegyű kód keresés szüneteltetése, amíg a QR-kód lefut...');
-        await new Promise((r) => setTimeout(r, 400));
-      }
-
-      try {
-        await moodlePage.goto(courseUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
-        await ensureMoodleLoggedIn(moodlePage, courseUrl);
-
-        let submitLink = null;
-        for (const sel of SUBMIT_LINK_SELECTORS) {
-          const loc = moodlePage.locator(sel).first();
-          if ((await loc.count()) > 0 && (await loc.isVisible())) {
-            submitLink = loc;
-            break;
-          }
-        }
-
-        if (submitLink) {
-          const href = await submitLink.getAttribute('href');
-          const sessMatch = href?.match(/[?&]sessid=(\d+)/i);
-          const sessId = sessMatch ? sessMatch[1] : null;
-
-          if (sessId && completedSessionIds.has(sessId)) {
-            console.log(`ℹ️ [KORÁBBAN MEGERŐSÍTVE] ${courseUrl} (sessid=${sessId}): más tárgyak keresése folytatódik.`);
-            continue;
-          }
-
-          console.log(`🎯 [TALÁLAT] Aktív jelenlét űrlap megtalálva itt: ${courseUrl}`);
-
-          await Promise.all([
-            moodlePage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {}),
-            submitLink.click(),
-          ]);
-
-          const res = await fillAttendanceFormIfPresent(moodlePage, code);
-          if (res.success) {
-            if (sessId) completedSessionIds.add(sessId);
-            console.log(`🎉 [SIKER] "${code}" -> ${res.detail}`);
-            return true;
-          } else {
-            console.warn(`⚠️ [FIGYELEM] Űrlap megvolt, de: ${res.detail} (${href})`);
-          }
-        }
-      } catch (err) {
-        console.warn(`⚠️ [LINK HIBA] ${courseUrl}: ${err.message}`);
-      }
-    }
-
-    if (attempt < maxAttempts) {
-      console.log(
-        `⏳ [BUFFER VÁRAKOZÁS] Nem sikerült megerősített jelenlétet rögzíteni. Újrapróbálás ${
-          retryWaitMs / 1000
-        } mp múlva...`
-      );
-      await new Promise((r) => setTimeout(r, retryWaitMs));
+  for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo++) {
+    log.info(`\n🔍 [KÓD KERESÉS #${attemptNo}/${maxAttempts}] "${code}" próbálása...`);
+    const res = await attemptCodeAcrossLinks(moodlePage, code, config, { signal, attemptNo });
+    if (res.success) return true;
+    if (res.fatal || res.noEligible || res.aborted) return false;
+    if (attemptNo < maxAttempts) {
+      log.info(`⏳ [BUFFER VÁRAKOZÁS] Nem sikerült megerősített jelenlétet rögzíteni. Újrapróbálás ${retryWaitMs / 1000} mp múlva...`);
+      await sleep(retryWaitMs, signal);
     }
   }
-
-  console.error(`❌ [LEJÁRT] Nem sikerült megerősített jelenlétet rögzíteni a(z) "${code}" kóddal.`);
+  log.error(`❌ [LEJÁRT] Nem sikerült megerősített jelenlétet rögzíteni a(z) "${code}" kóddal.`);
   return false;
 }

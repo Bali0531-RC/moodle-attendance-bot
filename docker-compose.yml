@@ -7,11 +7,11 @@ services:
     environment:
       - TZ=Europe/Budapest
       - HEADLESS=true
+      - DATA_DIR=/data
     env_file:
       - .env
     volumes:
-      - ./config.json:/app/config.json
-      - ./.browser-profile:/app/.browser-profile
-      - ./auth.json:/app/auth.json
-      - ./.copilot-token.json:/app/.copilot-token.json
-      - ./.passkeys.json:/app/.passkeys.json
+      # One directory instead of single-file mounts (Docker would create *directories* for missing files).
+      # Contains: config.json, auth.json, .passkeys.json, .copilot-token.json, .browser-profile/, bot.log
+      # First run:  mkdir -p data && cp config.example.json data/config.json && sudo chown -R 1000:1000 data
+      - ./data:/data

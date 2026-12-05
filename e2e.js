@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { chromium } from 'playwright';
 import { decodeQrFromBuffer } from './qr.js';
-import { extractSixCharCode } from './extractor.js';
+import { extractSixCharCode, getAiCredentials } from './extractor.js';
 import { submitQrUrl, submitSixCharCodeAcrossLinks } from './moodle.js';
 import { checkActiveSchedule, checkCourseSchedule } from './schedule.js';
 
@@ -19,13 +19,18 @@ async function runSelfTest() {
     { msg: 'ic7uoe', context: [], expected: 'ic7uoe' },
     { msg: 'a mai kód: ab12cd', context: [], expected: 'ab12cd' },
     { msg: 'sziasztok valaki küldte már?', context: [], expected: null },
-    { msg: 'hupszi', context: ['ez prog1 lett'], expected: null },
+    // csak AI-jal különböztethető meg a sima szótól
+    { msg: 'hupszi', context: ['ez prog1 lett'], expected: null, needsAi: true },
     { msg: 'beírták táblára: 9k4m2p', context: [], expected: '9k4m2p' },
     { msg: 'srácok a táblára felírták hogy m8p4k1 siessetek', context: [], expected: 'm8p4k1' },
     { msg: 'ma délután megyek boltba venni kenyeret', context: [], expected: null },
   ];
 
   for (const c of cases) {
+    if (c.needsAi && !getAiCredentials()) {
+      console.log(`   Üzenet: "${c.msg}" -> kihagyva (nincs AI beállítva)`);
+      continue;
+    }
     const got = await extractSixCharCode(c.msg, c.context);
     console.log(`   Üzenet: "${c.msg}" -> Kinyert: ${got} (Várt: ${c.expected})`);
     if (got !== c.expected) throw new Error(`Kód kinyerési hiba: ${got} !== ${c.expected}`);
@@ -183,20 +188,21 @@ async function runSelfTest() {
       throw new Error(`QR dekódolási eltérés: ${decodedUrl}`);
     }
 
-    const qrOk = await submitQrUrl(page, decodedUrl);
+    const qrOk = await submitQrUrl(page, decodedUrl, { moodle_base_url: base });
     if (!qrOk || !submittedFormData?.autoRecorded) {
       throw new Error('QR URL beküldés sikertelen');
     }
 
     // Test deduplication: sending a 2nd QR for the same sessid=777 should be skipped immediately
     submittedFormData = null;
-    await submitQrUrl(page, `${base}/mod/attendance/attendance.php?sessid=777&qrpass=SECONDQR`);
+    await submitQrUrl(page, `${base}/mod/attendance/attendance.php?sessid=777&qrpass=SECONDQR`, { moodle_base_url: base });
     if (submittedFormData !== null) {
       throw new Error('Deduplikáció hiba: újra megnyitotta ugyanazt a sessid-t!');
     }
 
     // Test course_schedules rejection: sessid=5303 belongs to course 586640 (Prog 1), which is only allowed on Friday 18:00-20:00
     const restrictedConfig = {
+      moodle_base_url: base,
       timezone: 'Europe/Budapest',
       course_schedules: {
         [`${base}/mod/attendance/view.php?id=586640`]: {
@@ -218,7 +224,7 @@ async function runSelfTest() {
     const whitelistRejected = await submitQrUrl(
       page,
       `${base}/mod/attendance/attendance.php?sessid=5309&qrpass=FASTQR`,
-      { attendance_urls: [`${base}/mod/attendance/view.php?id=596153`] }
+      { moodle_base_url: base, attendance_urls: [`${base}/mod/attendance/view.php?id=596153`] }
     );
     if (whitelistRejected !== false || submittedFormData !== null) {
       throw new Error('Whitelist szűrés hiba: nem tiltotta le az előteljesített tárgyat (sessid=5309)!');
