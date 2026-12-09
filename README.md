@@ -19,6 +19,18 @@ A bot a háttérben figyeli a megadott **Messenger csoportot**, és:
 
 ---
 
+## ✨ Párhuzamos kódok, órás újrapróba, értesítések
+
+- **Párhuzamos kód-feladatok:** minden beérkező 6-jegyű kód **saját böngészőfülön, külön feladatként** fut (`max_parallel_codes`, alapból 3). Egy beragadt vagy téves kód **nem tartja fel** a következőt, a QR-kódok pedig a saját fülükön futnak, így egymást sem blokkolják.
+- **Kétszeri próba:** a kódot a bot (1) **érkezéskor** azonnal kipróbálja (és próbálja, amíg a jelenléti űrlap meg nem nyílik), majd ha ez nem sikerült, (2) **a következő egész órakor (xx:00)** újra megpróbálja, és **további 2 percig** próbálkozik. Ez az `hourly_retry` beállítással szabályozható (lásd lent). Az órás újrapróba csak `active_schedule` szerinti aktív időben fut.
+- **Nincs végtelen spam:** ha a Moodle minden megnyitott űrlapon többször egymás után *helytelen jelszónak* jelzi a kódot (`rejected_strikes`), a bot abbahagyja az adott kört.
+- **Értesítések (Telegram / Discord / ntfy):** jelenlét-rögzítés, sikertelen kód, Messenger/Moodle kijelentkezés, a csoport „elnémulása” (megváltozott Messenger-felület?), indulás. Beállítás a `.env`-ben.
+- **Biztonságosabb alapok:** a titkos fájlok (`auth.json`, `.passkeys.json`, tokenek) `0600` jogokkal, atomikusan íródnak; a `config.json` hibás szerkesztése nem állítja le a botot (a korábbi beállítás marad, a hiba kiíródik); az AI alapból **ki van kapcsolva** (csak regex).
+
+> ⚠️ **Felelősség:** a bot a nevedben rögzít jelenlétet. Csak olyan órákon használd, amelyeken ténylegesen részt veszel – a hiányzás elfedése tanulmányi fegyelmi ügy lehet, és az egyetem szabályzata szerint is tilos lehet.
+
+---
+
 ## 🛠️ 1. Telepítés (Helyi gépen az első belépéshez)
 
 A legelső bejelentkezést (Messenger + Moodle KCA + Passkey regisztráció) érdemes a saját gépeden, ablakos (`headless: false`) módban megcsinálni, majd egyetlen paranccsal kimenteni és felrakni a szerverre.
@@ -86,6 +98,11 @@ Szerkeszd a **`config.json`** fájlt:
 }
 ```
 - **`active_schedule`**: Naponként megadhatod, mettől meddig figyeljen a bot (akár több idősávot is megadhatsz egy napon belül). Idősávon kívül **Alvó módba** kapcsol (nem hív AI-t és nem nyit meg semmit). Ha menet közben átírod a `config.json`-t, a bot újraindítás nélkül azonnal újratölti!
+- **`max_parallel_codes`** *(alapból 3)*: hány kódot próbáljon egyszerre (mindegyik külön fülön).
+- **`retry_max_attempts` / `retry_if_not_open_seconds`**: az *érkezéskori* próbálkozás (alapból 35 × 20 mp, amíg az űrlap meg nem nyílik).
+- **`hourly_retry`** *(alapból bekapcsolva)*: `{ "enabled": true, "duration_minutes": 2, "interval_seconds": 5 }` – a következő egész órakor (xx:00) újrapróbálja a még nem rögzített kódot, `duration_minutes` percig, `interval_seconds` másodpercenként.
+- **`rejected_strikes`** *(alapból 3)*: ennyiszer egymás után elutasított kód után a bot feladja az adott kört (az órás újrapróba ettől még lefut).
+- **`observer_silence_minutes`** *(alapból 60, 0 = ki)*: ennyi néma idő után (óra közben) figyelmeztet, hogy a Messenger-felület talán megváltozott.
 - **`attendance_urls`**: A felvett tárgyaid Moodle Jelenlét (`.../mod/attendance/view.php?id=...`) linkjei.
 - **`course_schedules` (Opcionális, több gyakorlati csoportos tárgyakhoz!):** Ha egy tárgyból több gyakorlati csoport van a héten és más csoportok is beküldik a közös Messengerbe a QR-kódjukat, itt megadhatod a tárgy `view.php?id=...` linkjéhez a **saját csoportod** pontos idősávját (`buffer_before_minutes: 10` perces óra előtti tűréssel).
   - Amikor bejön egy QR-kód (`...attendance.php?qrpass=...&sessid=5303`), a bot először **levágja róla a `qrpass`-t**, és ~100ms alatt megnézi, melyik tárgyhoz tartozik a `sessid=5303`. Ha a tárgy szerepel a `course_schedules`-ben, és épp nincs (és 10 percen belül sem lesz) belőle órád, **nem küldi be a jelenlétet** (`🛑 [QR SKIPPELVE - MÁS CSOPORT ÓRÁJA!]`)!
@@ -105,8 +122,14 @@ pnpm run sync-ics "https://neptun-ws01.uni-pannon.hu/hallgato/api/Calendar/Calen
 
 Szerkeszd a **`.env`** fájlt:
 ```ini
-AI_PROVIDER=copilot
-AI_MODEL=gpt-4o-mini
+# AI: none (alap, csak regex) | openai | github-models | copilot (nem hivatalos!)
+AI_PROVIDER=none
+
+# Értesítések (bármelyik): Telegram / Discord / ntfy
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+DISCORD_WEBHOOK_URL=
+NTFY_URL=
 
 # Opcionális: Facebook auto-relogin (ha a Messenger bármikor kidobná a sessiont a szerveren)
 FB_EMAIL=pelda@gmail.com
@@ -143,13 +166,20 @@ A Facebook már nem támogatja az új TOTP (Authenticator) kódokat sok fiókná
    ```
    *(Ellenőrizheted a `passkey-list` paranccsal).*
 
-### B) GitHub Copilot AI összekötése (`copilot-login`)
-- Ha a gépeden már be vagy lépve az OpenCode-ba (`~/.local/share/opencode/auth.json`), a bot **automatikusan** átveszi és lementi a tokenedet a `.copilot-token.json` fájlba!
-- Ha külön szeretnél belépni egy GitHub Copilot (Pro / Business / Student) fiókkal, írd be a bot termináljába:
-  ```text
-  copilot-login
-  ```
-  Nyisd meg a `https://github.com/login/device` oldalt, írd be a kapott 8 karakteres kódot, és a bot elmenti a `.copilot-token.json` fájlt.
+### B) AI (opcionális) – kód felismerése mondatba ágyazva
+
+Az AI **csak** akkor kell, ha a kód mondatba ágyazva jön (*"srácok felírták hogy m8p4k1"*). Nélküle a regex a tiszta kódokat (`X7B9K2`, `kód: ab12cd`) és a számjegyes/nagybetűs jelölteket így is felismeri. A válaszként csak olyan 6 karakter fogadható el, amely tényleg szerepel az üzenetben.
+
+| `AI_PROVIDER` | Mit használ |
+| :--- | :--- |
+| `none` *(alap)* | Csak regex, semmi külső hívás |
+| `openai` | Bármilyen OpenAI-kompatibilis API: `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL` |
+| `github-models` | **Hivatalos** GitHub Models: `GITHUB_MODELS_TOKEN` (vagy `GITHUB_TOKEN`, `models:read` joggal) |
+| `copilot` | ⚠️ **Nem hivatalos** Copilot végpont (VS Code kliensnek adja ki magát) – a GitHub feltételeibe ütközhet, saját felelősségre. Belépés: `copilot-login` a terminálban |
+
+Az AI **mindig opt-in**: `AI_PROVIDER` nélkül sosem megy külső hívás, akkor sem, ha van `AI_API_KEY` vagy mentett Copilot token. Az OpenCode tokenjének automatikus átvétele szintén **ki van kapcsolva**; csak `ALLOW_OPENCODE_TOKEN=true` esetén működik.
+
+**Biztonság:** a QR-kódokból / chat linkekből csak a `moodle_base_url` origin alatti `/mod/attendance/` linkek kerülnek a bejelentkezett Moodle fülre; a bot csak a `messenger_group_url`-ben megadott csoport üzeneteit dolgozza fel.
 
 ### C) Állapot ellenőrzése és mentés (`status` & `save`)
 Írd be a terminálba:
@@ -161,7 +191,9 @@ Ha azt látod, hogy `📌 Messenger Session: 🟢 BELÉPVE (c_user & xs OK)` és
 save
 exit
 ```
-Ez létrehozza a hordozható **`auth.json`** (sütik + IndexedDB), **`.passkeys.json`** (FIDO2 privát kulcs) és **`.copilot-token.json`** fájlokat.
+> ℹ️ Az `auth.json` sütiket és localStorage-t állít vissza induláskor. A Messenger E2EE kulcsai IndexedDB-ben vannak, amit Playwright nem tud meglévő profilba visszaírni – ezek költöztetéséhez a **`.browser-profile/`** mappát is másold át.
+
+Ez létrehozza a hordozható **`auth.json`** (sütik + IndexedDB), **`.passkeys.json`** (FIDO2 privát kulcs) és – ha használod – **`.copilot-token.json`** fájlokat (mind `0600` jogokkal).
 
 ---
 
@@ -176,39 +208,51 @@ Amikor a bot fut, a terminálba bármikor beírhatsz teszt parancsokat (a kézi 
 | `status` | Kiírja a Messenger session (`c_user`), a Passkey-ek, a Moodle URL és az órarend állapotát |
 | `passkey-register` | Megnyitja a Facebook Passkey regisztrációt a virtuális FIDO2 chippel |
 | `passkey-list` | Kilistázza a `.passkeys.json`-ba mentett kulcsokat |
-| `copilot-login` | GitHub Copilot Device Flow bejelentkezés |
+| `copilot-login` | GitHub Copilot Device Flow bejelentkezés (nem hivatalos mód) |
+| `codes` | Futó / órás újrapróbára váró kód-feladatok listája |
+| `cancel KÓD` | Egy kód-feladat leállítása |
 | `save` | Kimenti a teljes böngésző állapotot az `auth.json` és `.passkeys.json` fájlokba |
 | `exit` | Mentés és tiszta leállás |
 
-Automata önteszt (Mock Moodle szerverrel + QR generálással + Copilot AI teszttel):
+Tesztek:
 ```bash
-pnpm test
+pnpm test        # gyors egységtesztek (párhuzamos kódok, órás újrapróba, config, kinyerés) – CI is ezt futtatja
+pnpm test:e2e    # teljes önteszt Mock Moodle szerverrel + QR generálással (Chromium kell hozzá)
 ```
 
 ---
 
 ## 🚀 5. Szerverre költöztetés (Docker Compose 0-24 Headless módban)
 
+A konténer egyetlen **`./data`** mappát csatol (`/data`), ebben él minden módosítható / titkos fájl: `config.json`, `auth.json`, `.passkeys.json`, `.copilot-token.json`, `.browser-profile/`, naplók. A konténer nem rootként (`node`, uid 1000) fut, és beépített `HEALTHCHECK`-je van (`docker ps` → `healthy`).
+
 Miután a helyi gépeden beléptél és futtattál egy `save` + `exit` parancsot:
 
-### 1. Másold fel a mappát (a titkos session fájlokkal együtt) a szerveredre:
+### 1. Másold fel a projektet a szerverre
 ```bash
-rsync -avz --exclude 'node_modules' --exclude '.browser-profile/Singleton*' \
+rsync -avz --exclude node_modules --exclude 'data' --exclude '.browser-profile' \
   ./ root@SZERVER_IP:~/moodle-attendance-bot/
 ```
-*(Fontos, hogy a `config.json`, `.env`, `auth.json`, `.passkeys.json`, `.copilot-token.json` és `.browser-profile/` is felkerüljön a szerverre!)*
 
-### 2. Indítsd el a szerveren Docker Compose-zal:
+### 2. Készítsd elő az adatmappát a szerveren
 ```bash
 cd ~/moodle-attendance-bot
-docker compose up -d --build
+mkdir -p data
+cp config.json auth.json .passkeys.json data/        # amelyik létezik
+cp -r .browser-profile data/                          # opcionális, de megspórolja az újra-belépést
+cp .env.example .env                                  # ha még nincs .env, és töltsd ki
+sudo chown -R 1000:1000 data
+chmod 600 data/auth.json data/.passkeys.json 2>/dev/null
 ```
 
-### 3. Élő logok követése a szerveren:
+### 3. Indítsd el, és kövesd a logot
 ```bash
+docker compose up -d --build
 docker compose logs -f
 ```
-A konténer `restart: unless-stopped` beállítással fut, `Europe/Budapest` időzónával, és a `config.json` / `auth.json` / `.passkeys.json` fájlokat közvetlenül csatolja (volume mount), így bármikor szerkesztheted a `config.json`-t a szerveren újraindítás nélkül.
+A `config.json`-t a `data/` mappában szerkesztheted újraindítás nélkül (a bot 2 mp-en belül újratölti; hibás JSON esetén a régi beállítás marad, és a hiba kiíródik).
+
+> **Régi, több-fájlos compose-ról frissítesz?** Mozgasd a fájlokat a `data/` mappába (lásd 2. lépés), majd `docker compose up -d --build`. Natív futtatásnál nincs teendő: `DATA_DIR` nélkül minden a projektmappában marad.
 
 ---
 
@@ -216,7 +260,7 @@ A konténer `restart: unless-stopped` beállítással fut, `Europe/Budapest` id�
 
 Válaszd ki, hogyan töltötted le a projektet, és hogyan futtatod. A parancsokat a projekt mappájában futtasd, kivéve ahol mást írunk.
 
-**Frissítés előtt:** készíts biztonsági másolatot a saját fájljaidról: `config.json`, `.env`, `auth.json`, `.passkeys.json`, `.copilot-token.json`, `.neptun-calendar.ics` és a teljes `.browser-profile/` mappa, ha léteznek. A böngészőprofilt csak a bot leállítása után másold. Ezek között jelszavak, hozzáférési tokenek és privát kulcsok lehetnek: a másolatot biztonságos helyen tárold, ne oszd meg és ne töltsd fel nyilvánosan!
+**Frissítés előtt:** készíts biztonsági másolatot a saját fájljaidról (Dockeren a teljes `data/` mappa; natívan): `config.json`, `.env`, `auth.json`, `.passkeys.json`, `.copilot-token.json`, `.neptun-calendar.ics` és a teljes `.browser-profile/` mappa, ha léteznek. A böngészőprofilt csak a bot leállítása után másold. Ezek között jelszavak, hozzáférési tokenek és privát kulcsok lehetnek: a másolatot biztonságos helyen tárold, ne oszd meg és ne töltsd fel nyilvánosan!
 
 ### 1. Ha `git clone` segítségével töltötted le
 

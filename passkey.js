@@ -1,9 +1,7 @@
 import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PASSKEYS_FILE = path.join(__dirname, '.passkeys.json');
+import { PASSKEYS_FILE } from './paths.js';
+import { log } from './logger.js';
+import { writeSecretFileSync } from './util.js';
 
 const attachedPages = new WeakSet();
 const activeAdapters = [];
@@ -52,18 +50,18 @@ export async function attachVirtualPasskeyToPage(page) {
 
     cdp.on('WebAuthn.credentialAdded', async () => {
       await syncPasskeysToFile(cdp, authenticatorId);
-      console.log('🎉 [PASSKEY REGISZTRÁLVA!] Új Passkey sikeresen elkapva és elmentve a .passkeys.json fájlba!');
+      log.info('🎉 [PASSKEY REGISZTRÁLVA!] Új Passkey sikeresen elkapva és elmentve a .passkeys.json fájlba!');
     });
 
     cdp.on('WebAuthn.credentialAsserted', () => {
-      console.log('⚡ [PASSKEY AUTO-LOGIN] A Facebook/Messenger Passkey 2FA kérést a bot automatikusan aláírta!');
+      log.info('⚡ [PASSKEY AUTO-LOGIN] A Facebook/Messenger Passkey 2FA kérést a bot automatikusan aláírta!');
       syncPasskeysToFile(cdp, authenticatorId).catch(() => {});
     });
 
     activeAdapters.push({ cdp, authenticatorId });
     return { cdp, authenticatorId };
   } catch (err) {
-    console.warn(`⚠️ [VIRTUAL PASSKEY HIBA] Nem sikerült aktiválni a CDP WebAuthn modult: ${err.message}`);
+    log.warn(`⚠️ [VIRTUAL PASSKEY HIBA] Nem sikerült aktiválni a CDP WebAuthn modult: ${err.message}`);
     return null;
   }
 }
@@ -83,11 +81,11 @@ export async function attachVirtualPasskeyAuthenticator(contextOrPage) {
 
   const saved = loadSavedPasskeys();
   if (saved.length > 0) {
-    console.log(
+    log.info(
       `🔑 [VIRTUAL PASSKEY] ${saved.length} db mentett Passkey betöltve minden fülre (.passkeys.json) -> 0ms auto-2FA aktív!`
     );
   } else {
-    console.log('🔑 [VIRTUAL PASSKEY] Virtuális FIDO2 Passkey modul aktív minden fülön (új Passkey regisztrációra kész)!');
+    log.info('🔑 [VIRTUAL PASSKEY] Virtuális FIDO2 Passkey modul aktív minden fülön (új Passkey regisztrációra kész)!');
   }
 
   return {
@@ -120,7 +118,7 @@ export async function syncPasskeysToFile(cdp, authenticatorId) {
         map.set(c.credentialId, c);
       }
       const merged = [...map.values()];
-      fs.writeFileSync(PASSKEYS_FILE, JSON.stringify(merged, null, 2));
+      writeSecretFileSync(PASSKEYS_FILE, JSON.stringify(merged, null, 2));
       return merged;
     }
   } catch {}

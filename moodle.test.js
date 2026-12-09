@@ -77,7 +77,7 @@ function mockMoodle(courses, outcomes = ['Your attendance in this session has be
 
 test('a whitelist miatt kihagyott QR nem akadályozza a későbbi kód leadását', async () => {
   const { page, submitted } = mockMoodle([{ id: '101', session: '9101' }]);
-  assert.equal(await submitQrUrl(page, qrUrl('9101'), { attendance_urls: [courseUrl('102')] }), false);
+  assert.equal(await submitQrUrl(page, qrUrl('9101'), { moodle_base_url: base, attendance_urls: [courseUrl('102')] }), false);
   assert.equal(await submitSixCharCodeAcrossLinks(page, 'AB12CD', {
     attendance_urls: [courseUrl('101')], retry_max_attempts: 1,
   }), true);
@@ -89,10 +89,11 @@ test('az órarend miatt kihagyott QR később újra feldolgozható', async () =>
   const today = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Budapest', weekday: 'long' }).format(new Date());
   const otherDay = today === 'Monday' ? 'Tuesday' : 'Monday';
   assert.equal(await submitQrUrl(page, qrUrl('9103'), {
+    moodle_base_url: base,
     attendance_urls: [courseUrl('103')],
     course_schedules: { [courseUrl('103')]: { windows: [{ day: otherDay, start: '08:00', end: '10:00' }] } },
   }), false);
-  assert.equal(await submitQrUrl(page, qrUrl('9103'), { attendance_urls: [courseUrl('103')] }), true);
+  assert.equal(await submitQrUrl(page, qrUrl('9103'), { moodle_base_url: base, attendance_urls: [courseUrl('103')] }), true);
   assert.deepEqual(submitted, [{ session: '9103', password: 'ABC123' }]);
 });
 

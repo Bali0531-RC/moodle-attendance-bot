@@ -5,6 +5,9 @@ config.json
 .copilot-token.json
 .passkeys.json
 .neptun-calendar.ics
+.heartbeat
+data/
 .env
 *.log
+*.log.1
 .DS_Store
